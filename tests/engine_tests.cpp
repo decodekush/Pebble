@@ -1,5 +1,6 @@
 #include "mini_leveldb/mini_kv_store.h"
 #include "mini_leveldb/coding.h"
+#include "mini_leveldb/crc32.h"
 
 #include <atomic>
 #include <chrono>
@@ -101,6 +102,39 @@ static std::string wal_record(OperationType type, uint64_t seq, std::string_view
     return out.str();
 }
 
+static std::string segmented_wal_header()
+{
+    std::ostringstream out(std::ios::binary);
+    out.write("MWAL", 4);
+    coding::write_raw(out, uint32_t{2});
+    return out.str();
+}
+
+static std::string segmented_wal_record(OperationType type, uint64_t seq, std::string_view key, std::string_view value)
+{
+    const std::string payload = wal_record(type, seq, key, value);
+    const uint32_t crc = coding::crc32(payload);
+    std::ostringstream out(std::ios::binary);
+    coding::write_raw(out, crc);
+    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    return out.str();
+}
+
+static uint64_t total_wal_bytes(const fs::path& dir = ".")
+{
+    uint64_t total = 0;
+    for (const auto& entry : fs::directory_iterator(dir))
+    {
+        if (!entry.is_regular_file()) continue;
+        const std::string name = entry.path().filename().string();
+        if (name == "wal.log" || (name.starts_with("wal_") && name.ends_with(".log")))
+        {
+            total += fs::file_size(entry.path());
+        }
+    }
+    return total;
+}
+
 static void write_bytes(const std::string& path, std::string_view bytes)
 {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -154,7 +188,7 @@ static void reopen()
         store.erase("gone");
         store.close();
         store.close();
-        require(fs::file_size("wal.log") == 0, "successful close checkpoints WAL");
+        require(total_wal_bytes() == 0, "successful close checkpoints WAL");
     }
     mini_kv_store store;
     require(store.get("gone").empty(), "reopen tombstone");
@@ -318,27 +352,100 @@ static void crash_recovery(bool after_flush)
 
 static void truncated_wal()
 {
-    const auto complete = wal_record(OperationType::kValue, 2, "complete", "kept");
-    const auto tail = wal_record(OperationType::kValue, 3, "tail", "partial");
+    const auto header = segmented_wal_header();
+    const auto complete = segmented_wal_record(OperationType::kValue, 2, "complete", "kept");
+    const auto tail = segmented_wal_record(OperationType::kValue, 3, "tail", "partial");
     for (size_t prefix = 1; prefix < tail.size(); ++prefix)
     {
         const auto previous = fs::current_path();
         fs::create_directory(std::to_string(prefix)); fs::current_path(std::to_string(prefix));
-        write_bytes("wal.log", complete + tail.substr(0, prefix));
+        write_bytes("wal_000001.log", header + complete + tail.substr(0, prefix));
         {
             mini_kv_store store;
             require(store.get("complete") == "kept", "retain complete WAL prefix");
             require(store.get("tail").empty(), "ignore incomplete record");
+            require(fs::file_size("wal_000001.log") == header.size() + complete.size(),
+                    "trim partial bytes on WAL recovery");
             store.put("after", "valid");
-            const auto expected = complete.size() + wal_record(OperationType::kValue, 3, "after", "valid").size();
-            require(fs::file_size("wal.log") == expected, "trim partial bytes before append");
             store.close();
         }
         mini_kv_store reopened;
+        require(reopened.get("complete") == "kept", "replayed value survives reopen");
         require(reopened.get("after") == "valid", "appended value survives reopen");
         reopened.close();
         fs::current_path(previous);
     }
+}
+
+static void wal_crc_corruption()
+{
+    const auto header = segmented_wal_header();
+    const auto rec1 = segmented_wal_record(OperationType::kValue, 1, "good", "ok");
+    auto rec2 = segmented_wal_record(OperationType::kValue, 2, "corrupt", "badvalue");
+    // Flip a bit inside the value payload of rec2 (without touching lengths)
+    rec2.back() ^= 0x55;
+    write_bytes("wal_000001.log", header + rec1 + rec2);
+    {
+        mini_kv_store store;
+        require(store.get("good") == "ok", "valid record before corruption survives");
+        require(store.get("corrupt").empty(), "CRC32 rejects bit-flipped WAL record");
+        require(fs::file_size("wal_000001.log") == header.size() + rec1.size(),
+                "corrupted tail truncated cleanly");
+        store.close();
+    }
+}
+
+static void wal_rotation()
+{
+    mini_kv_store store;
+    for (int r = 0; r < 6; ++r)
+    {
+        force_flush(store, r);
+    }
+    store.put("active:only", "stays-in-current-wal");
+    // Wait briefly for any last flush cleanup; obsolete WAL segments <= max_flushed_wal_id must be gone
+    size_t wal_count = 0;
+    for (const auto& entry : fs::directory_iterator("."))
+    {
+        const auto name = entry.path().filename().string();
+        if (name.starts_with("wal_") && name.ends_with(".log")) ++wal_count;
+    }
+    require(wal_count <= 2, "flushed WAL segments are garbage collected instead of growing unboundedly");
+    require(store.get("active:only") == "stays-in-current-wal", "active value readable");
+    store.close();
+    require(total_wal_bytes() == 0, "close removes all WAL segments");
+}
+
+static void db_dir_isolation()
+{
+    const fs::path prev = fs::current_path();
+    Options opt_a;
+    opt_a.db_dir = prev / "db_a";
+    opt_a.wal_sync = SyncMode::kFsync;
+    Options opt_b;
+    opt_b.db_dir = prev / "db_b";
+    opt_b.compaction_type = CompactionType::kSizeTiered;
+
+    {
+        mini_kv_store store_a(opt_a);
+        mini_kv_store store_b(opt_b);
+        store_a.put("shared", "from_a");
+        store_b.put("shared", "from_b");
+        store_a.flush();
+        store_b.flush();
+        require(store_a.get("shared") == "from_a", "db_a isolated");
+        require(store_b.get("shared") == "from_b", "db_b isolated");
+        require(store_a.get_stats().flushes_completed >= 1, "stats track flushes");
+        store_a.close();
+        store_b.close();
+    }
+    require(fs::exists(opt_a.db_dir / "MANIFEST"), "db_a manifest written inside db_dir");
+    require(fs::exists(opt_b.db_dir / "MANIFEST"), "db_b manifest written inside db_dir");
+
+    mini_kv_store reopened_a(opt_a);
+    mini_kv_store reopened_b(opt_b);
+    require(reopened_a.get("shared") == "from_a", "db_a reopened isolated");
+    require(reopened_b.get("shared") == "from_b", "db_b reopened isolated");
 }
 
 static void reopen_versions()
@@ -425,7 +532,7 @@ static void io_failure()
         bool failed = false;
         try { store.close(); } catch (const std::runtime_error&) { failed = true; }
         require(failed, "manifest I/O failure propagates through close");
-        require(fs::file_size("wal.log") > 0, "failed publication retains WAL");
+        require(total_wal_bytes() > 0, "failed publication retains WAL");
     }
     fs::remove("MANIFEST.tmp");
     mini_kv_store recovered;
@@ -443,7 +550,9 @@ int main(int argc, char** argv)
         {"wal_replay", wal_replay}, {"crash_recovery", [] { crash_recovery(false); }},
         {"flush_crash_recovery", [] { crash_recovery(true); }}, {"truncated_wal", truncated_wal},
         {"reopen_versions", reopen_versions}, {"empty_key", empty_key}, {"all_deleted", all_deleted},
-        {"concurrent_compaction", concurrent_compaction}, {"io_failure", io_failure}};
+        {"concurrent_compaction", concurrent_compaction}, {"io_failure", io_failure},
+        {"wal_crc_corruption", wal_crc_corruption}, {"wal_rotation", wal_rotation},
+        {"db_dir_isolation", db_dir_isolation}};
     try
     {
         if (argc != 2 || !cases.contains(argv[1])) throw std::runtime_error("provide a registered test case");

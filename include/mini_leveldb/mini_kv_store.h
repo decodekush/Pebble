@@ -3,34 +3,37 @@
 
 #include <atomic>
 #include <condition_variable>
-#include <shared_mutex>
-#include <fstream>
-#include <memory>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <deque>
-#include <unordered_map>
-#include <cstring> // Provides memcpy for subsequent memory byte stream decoding
-#include <list>
-#include <mutex>
-#include <thread>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
 
-#include "mini_leveldb/mem_table.h"
 #include "mini_leveldb/compaction.h"
-
-enum class CompactionType {
-    kLeveled,
-    kSizeTiered
-};
+#include "mini_leveldb/mem_table.h"
+#include "mini_leveldb/options.h"
 
 // Database Interface
-// Physical carrier: standard data unit extracted from disk
 class mini_kv_store
 {
     friend class CompactionStrategy;
     friend class LeveledCompaction;
     friend class SizeTieredCompaction;
+
 public:
     explicit mini_kv_store(CompactionType compaction_type = CompactionType::kLeveled);
+    explicit mini_kv_store(Options options);
     ~mini_kv_store();
 
     // Prevent copying and moving
@@ -40,103 +43,156 @@ public:
     mini_kv_store& operator=(mini_kv_store&&) = delete;
 
     void close();
-    [[nodiscard]] std::string get(std::string_view) const;
-    void put(std::string_view, std::string_view);
-    void erase(std::string_view);
+    void flush();
+    [[nodiscard]] std::string get(std::string_view key) const;
+    void put(std::string_view key, std::string_view value);
+    void erase(std::string_view key);
+
+    [[nodiscard]] EngineStats get_stats() const;
+    [[nodiscard]] const Options& options() const noexcept { return options_; }
+
 private:
+    Options options_;
+    std::filesystem::path db_dir_;
+
     mutable std::shared_mutex lifecycle_mutex_;
     bool closed_ = false;
-    // --- Active In-Memory Skip List ---
-    mutable std::shared_mutex rw_mutex; // In-memory skip list read-write lock
 
-    std::shared_ptr<mem_table> data_ = std::make_shared<mem_table>(); // Active in-memory skip list
-    std::atomic<uint64_t> current_seq_ = 0; // Maintains globally unique sequence number
+    // --- Active In-Memory Skip List ---
+    mutable std::shared_mutex rw_mutex;
+    std::shared_ptr<mem_table> data_ = std::make_shared<mem_table>();
+    std::atomic<uint64_t> current_seq_{0};
     size_t memtable_size_threshold_ = 4096;
 
-    // --- Serial Log Append ---
+    // --- Segmented Checksummed Write-Ahead Log ---
+#ifdef _WIN32
     std::ofstream wal_file_;
+#else
+    int wal_fd_ = -1;
+#endif
     mutable std::mutex wal_mutex_;
-    void append_to_wal(OperationType, uint64_t, std::string_view, std::string_view);
+    uint64_t active_wal_id_ = 1;
+    uint64_t max_flushed_wal_id_ = 0;
+    uint64_t next_wal_id_ = 1;
+    uint64_t pending_legacy_wal_cleanup_id_ = 0;
+    std::vector<std::byte> wal_scratch_buf_;
+
+    void open_wal_segment(uint64_t wal_id);
+    void close_wal_segment();
+    void append_to_wal(OperationType type, uint64_t seq, std::string_view key, std::string_view value);
+    void replay_wal_files();
+    void replay_segmented_wal(const std::filesystem::path& path, uint64_t wal_id);
+    void replay_legacy_wal(const std::filesystem::path& path);
+    void cleanup_flushed_wals(uint64_t flushed_wal_id);
 
     // --- Cache: LRU Block Retrieval ---
-    struct BlockPos // Unique 3D coordinates of the data block in the multi-dimensional matrix
+    struct BlockPos
     {
         uint64_t sst_id;
         uint64_t offset;
-        bool operator==(const BlockPos& other) const // Support hash collision
+        bool operator==(const BlockPos& other) const
         {
             return sst_id == other.sst_id && offset == other.offset;
         }
     };
-    struct BlockPosHash // Folds 2D physical coordinates into a 1D hash delimiter
+    struct BlockPosHash
     {
         size_t operator()(const BlockPos& k) const
         {
-            return std::hash<uint64_t>()(k.sst_id) ^ (std::hash<uint64_t>()(k.offset) << 1); // Uses bit shifting for hash obfuscation, preventing low-order collisions
+            return std::hash<uint64_t>()(k.sst_id) ^ (std::hash<uint64_t>()(k.offset) << 1);
         }
     };
     struct lru_cache
     {
-        const size_t capacity_ = 1024; // Physical limit: caches approx 4 MB of data blocks
-        mutable std::mutex mtx_; // Absolute exclusive lock, intercepts concurrent pointer redirection across multiple threads
+        const size_t capacity_ = 1024;
+        mutable std::mutex mtx_;
         struct block_elem
         {
             BlockPos pos;
             std::vector<std::byte> data;
         };
-        mutable std::list<std::shared_ptr<block_elem>> lru_queue_; // Physical timeline: doubly linked list, head is MRU (newest), tail is LRU (oldest)
-        mutable std::unordered_map<BlockPos, decltype(lru_queue_)::iterator, BlockPosHash> block_map_; // Mapping of block coordinates to queue nodes
+        mutable std::list<std::shared_ptr<block_elem>> lru_queue_;
+        mutable std::unordered_map<BlockPos, decltype(lru_queue_)::iterator, BlockPosHash> block_map_;
     } search_cache_;
 
-    std::shared_ptr<const std::vector<std::byte>> fetch_block(uint64_t, uint64_t, uint64_t) const; // Disk probe upgrade: instead of reading word by word, violently extracts the entire data block
+    std::shared_ptr<const std::vector<std::byte>> fetch_block(uint64_t, uint64_t, uint64_t) const;
     SearchResult search_in_sstable(std::string_view key, uint64_t sst_id) const;
 
-    // --- Single Background Flush Thread Scheduling ---
-    mutable std::shared_mutex bg_mutex_; // Flush queue lock
-
-    std::deque<std::shared_ptr<mem_table>> bg_queue_; // Flush task queue
-    std::condition_variable_any bg_cv_; // Flush task condition variable / waker
-    void background_compaction_routine(); // Flush scheduling routine
-    std::thread bg_thread_; // Flush thread
-    std::atomic<bool> stop_bg_thread_{false}; // Inter-thread communication - shutdown flag
+    // --- Background Flush & Compaction Thread ---
+    mutable std::shared_mutex bg_mutex_;
+    std::deque<std::shared_ptr<mem_table>> bg_queue_;
+    std::condition_variable_any bg_cv_;
+    std::condition_variable_any flush_done_cv_;
+    uint64_t completed_flush_seq_ = 0;
+    uint64_t submitted_flush_seq_ = 0;
+    void background_compaction_routine();
+    std::thread bg_thread_;
+    std::atomic<bool> stop_bg_thread_{false};
     std::exception_ptr bg_error_;
-    void flush_imm_to_sstable(const std::shared_ptr<mem_table>&); // Flush routine
-    class sst_scanner // SST record reader
+    void flush_imm_to_sstable(const std::shared_ptr<mem_table>&);
+
+    class sst_scanner
     {
         std::ifstream file_;
-        uint64_t index_offset_;
+        uint64_t index_offset_ = 0;
+
     public:
-        explicit sst_scanner(std::string_view);
+        explicit sst_scanner(const std::string& path);
 
         [[nodiscard]] bool has_next();
         [[nodiscard]] ParsedRecord next();
     };
+
     std::unique_ptr<CompactionStrategy> compaction_strategy_;
     CompactionType compaction_type_;
 
     // --- Multi-level File Matrix (Metadata) ---
-    mutable std::shared_mutex manifest_mutex_; // Metadata manifest lock
+    mutable std::shared_mutex manifest_mutex_;
+    std::vector<std::vector<uint64_t>> levels_;
+    std::atomic<uint64_t> next_sst_id_{1};
 
-    std::vector<std::vector<uint64_t>> levels_; // Core physical matrix: index represents level (0 is L0, 1 is L1, up to L6)
-    std::atomic<uint64_t> next_sst_id_ {1}; // Globally unique physical file addressing
-    std::string generate_sst_filename(uint64_t id) const; // SST filename generator
-    void save_manifest() const; // Metadata persistence
-    void load_manifest_and_rebuild_cache(); //Metadata reading and cache reconstruction
+    [[nodiscard]] std::string generate_sst_filename(uint64_t id) const;
+    [[nodiscard]] std::filesystem::path generate_wal_path(uint64_t id) const;
+    [[nodiscard]] std::filesystem::path manifest_path() const;
+    [[nodiscard]] std::filesystem::path manifest_tmp_path() const;
+    void save_manifest() const;
+    void load_manifest_and_rebuild_cache();
 
     // --- Cache: Sparse Key-Value Index, Bloom Filter ---
-    mutable std::shared_mutex cache_mutex_; // cache_mutex_ Cache lock
-
+    mutable std::shared_mutex cache_mutex_;
     struct index_record
     {
         std::string key;
         uint64_t offset;
     };
-    mutable std::unordered_map<uint64_t, std::vector<index_record>> index_cache_; // Sparse index storage structure: <SST_ID, [<key, offset>]>
+    mutable std::unordered_map<uint64_t, std::vector<index_record>> index_cache_;
+    mutable std::unordered_map<uint64_t, std::vector<uint8_t>> bloom_cache_;
+    static uint32_t bloom_hash(std::string_view, uint32_t);
+    std::vector<uint8_t> generate_bloom_filter(const std::vector<std::string>&) const;
+    bool may_exist_in_sst(uint64_t, std::string_view) const;
 
-    mutable std::unordered_map<uint64_t, std::vector<uint8_t>> bloom_cache_; // Bloom filter cache storage structure: <SST_ID, binary bitmap>
-    static uint32_t bloom_hash(std::string_view, uint32_t); // Underlying hash generator
-    std::vector<uint8_t> generate_bloom_filter(const std::vector<std::string>&) const; // Generates fixed-length bitmap from key list
-    bool may_exist_in_sst(uint64_t, std::string_view) const;  // Probe pre-interceptor
+    // --- Observability Counters ---
+    struct AtomicStats
+    {
+        std::atomic<uint64_t> puts{0};
+        std::atomic<uint64_t> erases{0};
+        std::atomic<uint64_t> gets{0};
+        std::atomic<uint64_t> logical_bytes_written{0};
+        std::atomic<uint64_t> wal_bytes_written{0};
+        std::atomic<uint64_t> flush_bytes_written{0};
+        std::atomic<uint64_t> compaction_bytes_read{0};
+        std::atomic<uint64_t> compaction_bytes_written{0};
+        std::atomic<uint64_t> flushes_completed{0};
+        std::atomic<uint64_t> compactions_completed{0};
+        std::atomic<uint64_t> write_stalls{0};
+        std::atomic<uint64_t> cache_hits{0};
+        std::atomic<uint64_t> cache_misses{0};
+        std::atomic<uint64_t> bloom_checks{0};
+        std::atomic<uint64_t> bloom_rejections{0};
+        std::atomic<uint64_t> range_pruned{0};
+        std::atomic<uint64_t> sst_disk_reads{0};
+    };
+    mutable AtomicStats stats_;
 };
 
-#endif //MINI_LEVELDB_MINI_KV_STORE_H
+#endif // MINI_LEVELDB_MINI_KV_STORE_H

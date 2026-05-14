@@ -1,6 +1,9 @@
-build/
+build*/
 .vscode/
 .DS_Store
+.gravitas/
 *.sst
+*.wal
+wal*.log
 MANIFEST*
-wal.log
+*.tmp

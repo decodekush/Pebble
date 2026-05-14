@@ -39,12 +39,14 @@ if(BUILD_TESTING)
     target_link_libraries(mini_leveldb_tests PRIVATE mini_leveldb::mini_leveldb)
     foreach(case IN ITEMS crud tombstone reopen memtable_flush compaction multiple_versions
             concurrent_close wal_replay crash_recovery flush_crash_recovery truncated_wal
-            reopen_versions empty_key all_deleted concurrent_compaction io_failure)
+            reopen_versions empty_key all_deleted concurrent_compaction io_failure
+            wal_crc_corruption wal_rotation db_dir_isolation)
         add_test(NAME engine.${case} COMMAND mini_leveldb_tests ${case})
         set_tests_properties(engine.${case} PROPERTIES TIMEOUT 30)
     endforeach()
     set_tests_properties(engine.wal_replay engine.crash_recovery engine.flush_crash_recovery
         engine.truncated_wal engine.compaction engine.reopen_versions engine.concurrent_compaction
+        engine.wal_crc_corruption engine.wal_rotation engine.db_dir_isolation
         PROPERTIES LABELS "integration")
 endif()
 

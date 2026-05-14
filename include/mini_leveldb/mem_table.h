@@ -55,8 +55,10 @@ public:
     void insert_record(std::string_view, uint64_t, std::string_view);
     void insert_tombstone(std::string_view, uint64_t);
 
-    // --- Space consumption ---
+    // --- Space consumption & WAL association ---
     [[nodiscard]] size_t approximate_memory_usage() const;
+    [[nodiscard]] uint64_t wal_id() const noexcept { return wal_id_; }
+    void set_wal_id(uint64_t id) noexcept { wal_id_ = id; }
 
 private:
     // --- Node structure ---
@@ -84,6 +86,7 @@ private:
     std::pmr::monotonic_buffer_resource arena_ {1024 * 1024}; // Memory pool
     std::pmr::polymorphic_allocator<> alloc_ {&arena_}; // Memory allocator
     size_t usage_ = 0; // Current memory usage
+    uint64_t wal_id_ = 0;
 };
 
 #endif //MINI_LEVELDB_ORDERED_MAP_H
