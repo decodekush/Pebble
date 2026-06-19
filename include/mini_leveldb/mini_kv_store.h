@@ -24,6 +24,45 @@
 #include "mini_leveldb/mem_table.h"
 #include "mini_leveldb/options.h"
 
+struct IndexRecord
+{
+    std::string key;
+    uint64_t offset = 0;
+};
+
+// Immutable metadata and disk lifetime owner for one SSTable.
+// Marked obsolete once compaction publishes a newer Version; unlinked when
+// the last in-flight reader drops its shared_ptr<const TableMeta>.
+struct TableMeta
+{
+    uint64_t sst_id = 0;
+    uint64_t file_size = 0;
+    uint64_t data_end = 0;
+    uint64_t max_seq = 0;
+    std::string min_key;
+    std::string max_key;
+    std::vector<IndexRecord> sparse_index;
+    std::vector<uint8_t> bloom_filter;
+    bool may_have_cross_block_duplicates = false;
+
+    std::filesystem::path file_path;
+    mutable std::atomic<bool> obsolete{false};
+
+    ~TableMeta()
+    {
+        if (obsolete.load(std::memory_order_acquire) && !file_path.empty())
+        {
+            std::error_code ec;
+            std::filesystem::remove(file_path, ec);
+        }
+    }
+};
+
+struct Version
+{
+    std::vector<std::vector<std::shared_ptr<const TableMeta>>> levels;
+};
+
 // Database Interface
 class mini_kv_store
 {
@@ -116,7 +155,7 @@ private:
     } search_cache_;
 
     std::shared_ptr<const std::vector<std::byte>> fetch_block(uint64_t, uint64_t, uint64_t) const;
-    SearchResult search_in_sstable(std::string_view key, uint64_t sst_id) const;
+    SearchResult search_in_sstable_meta(std::string_view key, const TableMeta& meta) const;
 
     // --- Background Flush & Compaction Thread ---
     mutable std::shared_mutex bg_mutex_;
@@ -146,30 +185,36 @@ private:
     std::unique_ptr<CompactionStrategy> compaction_strategy_;
     CompactionType compaction_type_;
 
-    // --- Multi-level File Matrix (Metadata) ---
+    // --- Versioned Multi-Level File Matrix ---
     mutable std::shared_mutex manifest_mutex_;
-    std::vector<std::vector<uint64_t>> levels_;
+    mutable std::shared_mutex version_mutex_;
+    std::shared_ptr<const Version> current_version_;
     std::atomic<uint64_t> next_sst_id_{1};
+
+    [[nodiscard]] std::shared_ptr<const Version> snapshot_version() const;
+    void publish_version_locked(std::shared_ptr<const Version> new_version,
+                                const std::vector<std::shared_ptr<const TableMeta>>& retired_tables);
 
     [[nodiscard]] std::string generate_sst_filename(uint64_t id) const;
     [[nodiscard]] std::filesystem::path generate_wal_path(uint64_t id) const;
     [[nodiscard]] std::filesystem::path manifest_path() const;
     [[nodiscard]] std::filesystem::path manifest_tmp_path() const;
-    void save_manifest() const;
+    void save_manifest_for_version(const Version& ver) const;
     void load_manifest_and_rebuild_cache();
+    void sync_file_if_required(const std::filesystem::path& p) const;
 
-    // --- Cache: Sparse Key-Value Index, Bloom Filter ---
-    mutable std::shared_mutex cache_mutex_;
-    struct index_record
-    {
-        std::string key;
-        uint64_t offset;
-    };
-    mutable std::unordered_map<uint64_t, std::vector<index_record>> index_cache_;
-    mutable std::unordered_map<uint64_t, std::vector<uint8_t>> bloom_cache_;
+    // --- SST v2 Trailer + Bloom Helpers ---
+    using index_record = IndexRecord;
+    static void write_sst_trailer(std::ofstream& sst_file,
+                                  uint64_t index_offset,
+                                  const std::vector<IndexRecord>& sparse_index,
+                                  const std::vector<uint8_t>& bloom_data,
+                                  std::string_view min_key,
+                                  std::string_view max_key,
+                                  uint64_t max_seq);
     static uint32_t bloom_hash(std::string_view, uint32_t);
     std::vector<uint8_t> generate_bloom_filter(const std::vector<std::string>&) const;
-    bool may_exist_in_sst(uint64_t, std::string_view) const;
+    bool may_exist_in_meta(const TableMeta& meta, std::string_view key) const;
 
     // --- Observability Counters ---
     struct AtomicStats

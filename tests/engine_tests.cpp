@@ -539,6 +539,142 @@ static void io_failure()
     require(recovered.get("recoverable") == "in-WAL", "recover after failed publication");
 }
 
+static void leveled_multilevel()
+{
+    Options opts;
+    opts.compaction_type = CompactionType::kLeveled;
+    opts.memtable_size_threshold = 4096;
+    opts.l0_compaction_trigger = 4;
+    opts.l1_max_bytes = 12288;
+    opts.level_size_multiplier = 2;
+    opts.target_sst_file_size = 4096;
+
+    std::map<std::string, std::string> oracle;
+    {
+        mini_kv_store store(opts);
+        for (int i = 0; i < 600; ++i)
+        {
+            const std::string k = "ml_" + std::to_string(10000 + i);
+            const std::string v = "val_" + std::to_string(i) + "_" + std::string(100, static_cast<char>('a' + (i % 26)));
+            store.put(k, v);
+            oracle[k] = v;
+        }
+        store.flush();
+
+        // Delete every 3rd key and overwrite every 5th key across multiple flushes
+        for (int i = 0; i < 600; i += 3)
+        {
+            const std::string k = "ml_" + std::to_string(10000 + i);
+            store.erase(k);
+            oracle.erase(k);
+        }
+        for (int i = 0; i < 600; i += 5)
+        {
+            const std::string k = "ml_" + std::to_string(10000 + i);
+            const std::string v = "updated_" + std::to_string(i) + "_" + std::string(100, 'Z');
+            store.put(k, v);
+            oracle[k] = v;
+        }
+        store.flush();
+        store.close();
+    }
+
+    mini_kv_store reopened(opts);
+    const auto stats = reopened.get_stats();
+    bool has_deeper = false;
+    for (size_t lvl = 2; lvl < stats.level_file_counts.size(); ++lvl)
+    {
+        if (stats.level_file_counts[lvl] > 0) has_deeper = true;
+    }
+    require(has_deeper, "multi-level leveled compaction populates L2+");
+    for (int i = 0; i < 600; ++i)
+    {
+        const std::string k = "ml_" + std::to_string(10000 + i);
+        const auto got = reopened.get(k);
+        const auto it = oracle.find(k);
+        const std::string exp = (it == oracle.end()) ? std::string{} : it->second;
+        require(got == exp, "multi-level leveled value/tombstone matches oracle for " + k);
+    }
+    reopened.close();
+}
+
+static void size_tiered_compaction()
+{
+    Options opts;
+    opts.compaction_type = CompactionType::kSizeTiered;
+    opts.memtable_size_threshold = 4096;
+    opts.size_tiered_trigger = 4;
+
+    std::map<std::string, std::string> oracle;
+    {
+        mini_kv_store store(opts);
+        for (int round = 0; round < 3; ++round)
+        {
+            for (int i = 0; i < 300; ++i)
+            {
+                const std::string k = "st_" + std::to_string(i);
+                if ((i + round) % 4 == 0)
+                {
+                    store.erase(k);
+                    oracle.erase(k);
+                }
+                else
+                {
+                    const std::string v = "r" + std::to_string(round) + "_" + std::string(96, 'k');
+                    store.put(k, v);
+                    oracle[k] = v;
+                }
+            }
+            store.flush();
+        }
+        store.close();
+    }
+
+    mini_kv_store reopened(opts);
+    const auto stats = reopened.get_stats();
+    require(stats.compactions_completed == 0, "fresh reopen has 0 compactions");
+    require(stats.level_file_counts.size() == 7, "levels stay bounded at num_levels=7");
+    for (int i = 0; i < 300; ++i)
+    {
+        const std::string k = "st_" + std::to_string(i);
+        const auto got = reopened.get(k);
+        const auto it = oracle.find(k);
+        const std::string exp = (it == oracle.end()) ? std::string{} : it->second;
+        require(got == exp, "size-tiered value/tombstone matches oracle for " + k);
+    }
+    reopened.close();
+}
+
+static void obsolete_sst_reclaim()
+{
+    Options opts;
+    opts.memtable_size_threshold = 4096;
+    opts.l0_compaction_trigger = 4;
+    opts.l1_max_bytes = 16384;
+    opts.target_sst_file_size = 4096;
+
+    mini_kv_store store(opts);
+    for (int r = 0; r < 20; ++r)
+    {
+        for (int i = 0; i < 40; ++i)
+        {
+            store.put("rec_" + std::to_string(i), "v" + std::to_string(r) + "_" + std::string(80, 'x'));
+        }
+        store.flush();
+    }
+    const auto stats = store.get_stats();
+    size_t live_in_manifest = 0;
+    for (size_t c : stats.level_file_counts) live_in_manifest += c;
+    size_t disk_ssts = 0;
+    for (const auto& e : fs::directory_iterator("."))
+    {
+        if (e.path().extension() == ".sst") ++disk_ssts;
+    }
+    require(disk_ssts == live_in_manifest, "no leaked or orphaned SST files remain on disk");
+    require(stats.compactions_completed > 0, "compactions recorded in stats");
+    store.close();
+}
+
 int main(int argc, char** argv)
 {
     executable = fs::absolute(argv[0]);
@@ -552,7 +688,8 @@ int main(int argc, char** argv)
         {"reopen_versions", reopen_versions}, {"empty_key", empty_key}, {"all_deleted", all_deleted},
         {"concurrent_compaction", concurrent_compaction}, {"io_failure", io_failure},
         {"wal_crc_corruption", wal_crc_corruption}, {"wal_rotation", wal_rotation},
-        {"db_dir_isolation", db_dir_isolation}};
+        {"db_dir_isolation", db_dir_isolation}, {"leveled_multilevel", leveled_multilevel},
+        {"size_tiered_compaction", size_tiered_compaction}, {"obsolete_sst_reclaim", obsolete_sst_reclaim}};
     try
     {
         if (argc != 2 || !cases.contains(argv[1])) throw std::runtime_error("provide a registered test case");

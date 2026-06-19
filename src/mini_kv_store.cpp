@@ -33,6 +33,7 @@ namespace
     constexpr std::array<uint8_t, 4> kWalMagic = {'M', 'W', 'A', 'L'};
     constexpr uint32_t kWalVersion = 2;
     constexpr uint64_t kManifestV2Magic = 0x4D4E463256320002ULL; // "MNF2V2\0\2"
+    constexpr uint64_t kSstV2Magic = 0x5353543256320002ULL;      // "SST2V2\0\2"
 
     bool parse_wal_filename_id(const std::filesystem::path& path, uint64_t& id_out)
     {
@@ -115,10 +116,13 @@ mini_kv_store::mini_kv_store(Options options)
     : options_(std::move(options)),
       db_dir_(options_.db_dir.empty() ? std::filesystem::path(".") : options_.db_dir),
       memtable_size_threshold_(options_.memtable_size_threshold),
-      compaction_type_(options_.compaction_type),
-      levels_(std::max<size_t>(options_.num_levels, 2))
+      compaction_type_(options_.compaction_type)
 {
     std::filesystem::create_directories(db_dir_);
+
+    auto init_ver = std::make_shared<Version>();
+    init_ver->levels.resize(std::max<size_t>(options_.num_levels, 2));
+    current_version_ = std::move(init_ver);
 
     if (compaction_type_ == CompactionType::kLeveled)
     {
@@ -244,6 +248,32 @@ void mini_kv_store::flush()
     if (bg_error_) std::rethrow_exception(bg_error_);
 }
 
+std::shared_ptr<const Version> mini_kv_store::snapshot_version() const
+{
+    std::shared_lock lock(version_mutex_);
+    return current_version_;
+}
+
+void mini_kv_store::publish_version_locked(std::shared_ptr<const Version> new_version,
+                                           const std::vector<std::shared_ptr<const TableMeta>>& retired_tables)
+{
+    std::shared_ptr<const Version> old_version;
+    {
+        std::unique_lock lock(version_mutex_);
+        old_version = std::move(current_version_);
+        current_version_ = std::move(new_version);
+    }
+    for (const auto& old_meta : retired_tables)
+    {
+        if (old_meta)
+        {
+            old_meta->obsolete.store(true, std::memory_order_release);
+        }
+    }
+    // Dropping old_version here immediately unlinks any retired SSTables with no active readers.
+    old_version.reset();
+}
+
 std::string mini_kv_store::get(const std::string_view key) const
 {
     std::shared_lock lifecycle_lock(lifecycle_mutex_);
@@ -267,29 +297,42 @@ std::string mini_kv_store::get(const std::string_view key) const
         }
     }
 
-    std::shared_lock manifest_lock(manifest_mutex_);
-    const auto& current_matrix = levels_;
+    // Lock-free-of-compaction SSTable lookup via immutable Version snapshot
+    const auto ver = snapshot_version();
+    if (!ver || ver->levels.empty()) return "";
 
-    for (const auto id : std::ranges::reverse_view(current_matrix[0]))
+    for (const auto& meta : std::ranges::reverse_view(ver->levels[0]))
     {
-        if (!may_exist_in_sst(id, key)) continue;
-        auto disk_result = search_in_sstable(key, id);
+        if (meta->sparse_index.empty()) continue;
+        if (key < meta->min_key || key > meta->max_key)
+        {
+            stats_.range_pruned.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (!may_exist_in_meta(*meta, key)) continue;
+        auto disk_result = search_in_sstable_meta(key, *meta);
         if (disk_result.status == SearchStatus::FNotOpen) throw std::runtime_error("Cannot read referenced SST");
         if (disk_result.status == SearchStatus::kFoundValue) return disk_result.value;
         if (disk_result.status == SearchStatus::kFoundDeletion) return "";
     }
 
-    for (size_t lvl = 1; lvl < current_matrix.size(); ++lvl)
+    for (size_t lvl = 1; lvl < ver->levels.size(); ++lvl)
     {
-        const auto& current_level_files = current_matrix[lvl];
-        if (current_level_files.empty()) continue;
+        const auto& level_tables = ver->levels[lvl];
+        if (level_tables.empty()) continue;
 
         if (compaction_type_ == CompactionType::kSizeTiered)
         {
-            for (const auto id : std::ranges::reverse_view(current_level_files))
+            for (const auto& meta : std::ranges::reverse_view(level_tables))
             {
-                if (!may_exist_in_sst(id, key)) continue;
-                auto disk_result = search_in_sstable(key, id);
+                if (meta->sparse_index.empty()) continue;
+                if (key < meta->min_key || key > meta->max_key)
+                {
+                    stats_.range_pruned.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (!may_exist_in_meta(*meta, key)) continue;
+                auto disk_result = search_in_sstable_meta(key, *meta);
                 if (disk_result.status == SearchStatus::FNotOpen) throw std::runtime_error("Cannot read referenced SST");
                 if (disk_result.status == SearchStatus::kFoundValue) return disk_result.value;
                 if (disk_result.status == SearchStatus::kFoundDeletion) return "";
@@ -297,32 +340,26 @@ std::string mini_kv_store::get(const std::string_view key) const
         }
         else
         {
-            uint64_t target_sst_id = 0;
-            bool found_file = false;
-
-            {
-                std::shared_lock cache_lock(cache_mutex_);
-                auto it = std::upper_bound(current_level_files.begin(), current_level_files.end(), key,
-                    [this](const std::string_view k, const uint64_t id)
-                    {
-                        if (index_cache_.at(id).empty()) return false;
-                        return k < index_cache_.at(id).front().key;
-                    });
-                if (it != current_level_files.begin())
+            auto it = std::upper_bound(level_tables.begin(), level_tables.end(), key,
+                [](const std::string_view k, const std::shared_ptr<const TableMeta>& m)
                 {
-                    target_sst_id = *(it - 1);
-                    found_file = true;
-                }
-            }
-
-            if (found_file)
+                    return k < m->min_key;
+                });
+            if (it != level_tables.begin())
             {
-                if (!may_exist_in_sst(target_sst_id, key)) continue;
-
-                auto disk_result = search_in_sstable(key, target_sst_id);
-                if (disk_result.status == SearchStatus::FNotOpen) throw std::runtime_error("Cannot read referenced SST");
-                if (disk_result.status == SearchStatus::kFoundValue) return disk_result.value;
-                if (disk_result.status == SearchStatus::kFoundDeletion) return "";
+                const auto& meta = *(it - 1);
+                if (key <= meta->max_key)
+                {
+                    if (!may_exist_in_meta(*meta, key)) continue;
+                    auto disk_result = search_in_sstable_meta(key, *meta);
+                    if (disk_result.status == SearchStatus::FNotOpen) throw std::runtime_error("Cannot read referenced SST");
+                    if (disk_result.status == SearchStatus::kFoundValue) return disk_result.value;
+                    if (disk_result.status == SearchStatus::kFoundDeletion) return "";
+                }
+                else
+                {
+                    stats_.range_pruned.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -429,20 +466,18 @@ EngineStats mini_kv_store::get_stats() const
     s.range_pruned = stats_.range_pruned.load(std::memory_order_relaxed);
     s.sst_disk_reads = stats_.sst_disk_reads.load(std::memory_order_relaxed);
 
-    std::shared_lock manifest_lock(manifest_mutex_);
-    s.level_file_counts.resize(levels_.size(), 0);
-    s.level_byte_sizes.resize(levels_.size(), 0);
-    for (size_t i = 0; i < levels_.size(); ++i)
+    const auto ver = snapshot_version();
+    if (ver)
     {
-        s.level_file_counts[i] = levels_[i].size();
-        for (uint64_t id : levels_[i])
+        s.level_file_counts.resize(ver->levels.size(), 0);
+        s.level_byte_sizes.resize(ver->levels.size(), 0);
+        for (size_t i = 0; i < ver->levels.size(); ++i)
         {
-            std::error_code ec;
-            const auto sz = std::filesystem::file_size(generate_sst_filename(id), ec);
-            if (!ec)
+            s.level_file_counts[i] = ver->levels[i].size();
+            for (const auto& meta : ver->levels[i])
             {
-                s.level_byte_sizes[i] += sz;
-                s.live_sst_bytes += sz;
+                s.level_byte_sizes[i] += meta->file_size;
+                s.live_sst_bytes += meta->file_size;
             }
         }
     }
@@ -688,7 +723,6 @@ void mini_kv_store::replay_segmented_wal(const std::filesystem::path& path, uint
         std::string value = coding::read_slice(wal_in, value_size);
         if (!wal_in) break;
 
-        // Verify CRC32 over [type_raw, seq, key_size, key, value_size, value]
         const size_t payload_len = (kRecordHeader - sizeof(uint32_t)) + key_size + value_size;
         payload_buf.resize(payload_len);
         std::byte* p = payload_buf.data();
@@ -854,32 +888,73 @@ void mini_kv_store::background_compaction_routine()
     }
 }
 
+void mini_kv_store::write_sst_trailer(std::ofstream& sst_file,
+                                      uint64_t index_offset,
+                                      const std::vector<IndexRecord>& sparse_index,
+                                      const std::vector<uint8_t>& bloom_data,
+                                      std::string_view min_key,
+                                      std::string_view max_key,
+                                      uint64_t max_seq)
+{
+    for (const auto& [idx_key, idx_offset] : sparse_index)
+    {
+        uint32_t k_size = static_cast<uint32_t>(idx_key.size());
+        coding::write_raw(sst_file, k_size);
+        coding::write_slice(sst_file, idx_key);
+        coding::write_raw(sst_file, idx_offset);
+    }
+
+    const uint64_t bloom_offset = static_cast<uint64_t>(sst_file.tellp());
+    coding::write_buffer(sst_file, std::span<const uint8_t>{bloom_data});
+
+    const uint64_t meta_offset = static_cast<uint64_t>(sst_file.tellp());
+    const uint32_t min_klen = static_cast<uint32_t>(min_key.size());
+    const uint32_t max_klen = static_cast<uint32_t>(max_key.size());
+    coding::write_raw(sst_file, min_klen);
+    coding::write_slice(sst_file, min_key);
+    coding::write_raw(sst_file, max_klen);
+    coding::write_slice(sst_file, max_key);
+    coding::write_raw(sst_file, max_seq);
+
+    // 32-byte v2 Footer
+    coding::write_raw(sst_file, index_offset);
+    coding::write_raw(sst_file, bloom_offset);
+    coding::write_raw(sst_file, meta_offset);
+    coding::write_raw(sst_file, kSstV2Magic);
+}
+
 void mini_kv_store::flush_imm_to_sstable(const std::shared_ptr<mem_table>& imm_to_flush)
 {
+    if (!imm_to_flush) return;
+
     uint64_t sst_id = next_sst_id_.fetch_add(1, std::memory_order_relaxed);
     std::string sst_path = generate_sst_filename(sst_id);
 
     std::ofstream sst_file(sst_path, std::ios::binary | std::ios::trunc);
     if (!sst_file.is_open()) throw std::runtime_error("Cannot open SST for flush");
 
-    std::vector<index_record> sparse_index;
-
+    std::vector<IndexRecord> sparse_index;
     uint64_t current_offset = 0;
     uint64_t last_block_offset = 0;
+    std::string min_key;
+    std::string max_key;
     std::string previous_key;
     bool have_previous_key = false;
+    uint64_t max_seq = 0;
 
     std::vector<std::string> all_keys_for_bloom;
+    const uint64_t block_size = std::max<size_t>(options_.block_size, 512);
 
     for (auto it = imm_to_flush->begin(); it != imm_to_flush->end(); ++it)
     {
         auto view = *it;
+        if (!have_previous_key) min_key = std::string(view.key);
+        if (view.seq > max_seq) max_seq = view.seq;
         all_keys_for_bloom.emplace_back(view.key);
 
         auto raw_payload = it.raw_payload();
 
-        if (constexpr uint64_t PAGE_SIZE = 4096;
-            (current_offset - last_block_offset >= PAGE_SIZE || current_offset == 0) &&
+        if ((current_offset - last_block_offset >= block_size || current_offset == 0) &&
             (!have_previous_key || view.key != previous_key))
         {
             sparse_index.emplace_back(std::string(view.key), current_offset);
@@ -892,21 +967,18 @@ void mini_kv_store::flush_imm_to_sstable(const std::shared_ptr<mem_table>& imm_t
         have_previous_key = true;
     }
 
-    uint64_t index_block_offset = current_offset;
-    for (const auto& [idx_key, idx_offset] : sparse_index)
+    if (!have_previous_key)
     {
-        uint32_t k_size = static_cast<uint32_t>(idx_key.size());
-        coding::write_raw(sst_file, k_size);
-        coding::write_slice(sst_file, idx_key);
-        coding::write_raw(sst_file, idx_offset);
+        sst_file.close();
+        std::error_code ec;
+        std::filesystem::remove(sst_path, ec);
+        return;
     }
+    max_key = previous_key;
 
-    uint64_t bloom_block_offset = sst_file.tellp();
+    uint64_t index_block_offset = current_offset;
     std::vector<uint8_t> bloom_data = generate_bloom_filter(all_keys_for_bloom);
-    coding::write_buffer(sst_file, std::span<const uint8_t>{bloom_data});
-
-    coding::write_raw(sst_file, index_block_offset);
-    coding::write_raw(sst_file, bloom_block_offset);
+    write_sst_trailer(sst_file, index_block_offset, sparse_index, bloom_data, min_key, max_key, max_seq);
 
     sst_file.flush();
     if (!sst_file) throw std::runtime_error("Cannot write SST during flush");
@@ -921,16 +993,25 @@ void mini_kv_store::flush_imm_to_sstable(const std::shared_ptr<mem_table>& imm_t
     }
 #endif
 
-    {
-        std::unique_lock cache_lock(cache_mutex_);
-        bloom_cache_[sst_id] = std::move(bloom_data);
-        index_cache_[sst_id] = std::move(sparse_index);
-    }
+    auto meta = std::make_shared<TableMeta>();
+    meta->sst_id = sst_id;
+    meta->file_size = total_sst_bytes;
+    meta->data_end = index_block_offset;
+    meta->max_seq = max_seq;
+    meta->min_key = std::move(min_key);
+    meta->max_key = std::move(max_key);
+    meta->sparse_index = std::move(sparse_index);
+    meta->bloom_filter = std::move(bloom_data);
+    meta->may_have_cross_block_duplicates = false;
+    meta->file_path = sst_path;
 
     uint64_t flushed_wal_id = 0;
     {
         std::unique_lock manifest_lock(manifest_mutex_);
-        levels_[0].push_back(sst_id);
+        auto cur_ver = snapshot_version();
+        auto next_ver = std::make_shared<Version>(*cur_ver);
+        next_ver->levels[0].push_back(meta);
+
         const uint64_t prev_flushed_wal = max_flushed_wal_id_;
         if (imm_to_flush->wal_id() > max_flushed_wal_id_)
         {
@@ -938,15 +1019,16 @@ void mini_kv_store::flush_imm_to_sstable(const std::shared_ptr<mem_table>& imm_t
         }
         try
         {
-            save_manifest();
+            save_manifest_for_version(*next_ver);
             flushed_wal_id = max_flushed_wal_id_;
         }
         catch (...)
         {
-            levels_[0].pop_back();
             max_flushed_wal_id_ = prev_flushed_wal;
+            meta->obsolete.store(true, std::memory_order_release);
             throw;
         }
+        publish_version_locked(std::move(next_ver), {});
     }
 
     if (flushed_wal_id != 0)
@@ -959,12 +1041,33 @@ void mini_kv_store::flush_imm_to_sstable(const std::shared_ptr<mem_table>& imm_t
 
 mini_kv_store::sst_scanner::sst_scanner(const std::string& path)
 {
-    file_.open(path, std::ios::binary);
+    file_.open(path, std::ios::binary | std::ios::ate);
     if (file_.is_open())
     {
-        file_.seekg(-static_cast<std::streamoff>(sizeof(uint64_t) * 2), std::ios::end);
-        coding::read_raw(file_, index_offset_);
-        file_.seekg(0, std::ios::beg);
+        const auto sz = static_cast<uint64_t>(file_.tellg());
+        if (sz >= 32)
+        {
+            file_.seekg(-8, std::ios::end);
+            uint64_t magic = 0;
+            coding::read_raw(file_, magic);
+            if (magic == kSstV2Magic)
+            {
+                file_.seekg(-32, std::ios::end);
+                coding::read_raw(file_, index_offset_);
+                file_.seekg(0, std::ios::beg);
+                return;
+            }
+        }
+        if (sz >= 16)
+        {
+            file_.seekg(-static_cast<std::streamoff>(sizeof(uint64_t) * 2), std::ios::end);
+            coding::read_raw(file_, index_offset_);
+            file_.seekg(0, std::ios::beg);
+        }
+        else
+        {
+            index_offset_ = 0;
+        }
     }
     else
     {
@@ -1025,7 +1128,19 @@ std::filesystem::path mini_kv_store::manifest_tmp_path() const
     return db_dir_ / "MANIFEST.tmp";
 }
 
-void mini_kv_store::save_manifest() const
+void mini_kv_store::sync_file_if_required(const std::filesystem::path& p) const
+{
+#ifndef _WIN32
+    if (options_.wal_sync == SyncMode::kFsync)
+    {
+        fsync_file_path(p);
+    }
+#else
+    (void)p;
+#endif
+}
+
+void mini_kv_store::save_manifest_for_version(const Version& ver) const
 {
     const auto tmp_manifest = manifest_tmp_path();
     const auto real_manifest = manifest_path();
@@ -1036,16 +1151,16 @@ void mini_kv_store::save_manifest() const
     const uint64_t current_id = next_sst_id_.load(std::memory_order_relaxed);
     coding::write_raw(out, current_id);
 
-    const uint32_t num_levels = static_cast<uint32_t>(levels_.size());
+    const uint32_t num_levels = static_cast<uint32_t>(ver.levels.size());
     coding::write_raw(out, num_levels);
 
-    for (const auto& level : levels_)
+    for (const auto& level : ver.levels)
     {
         uint32_t num_files = static_cast<uint32_t>(level.size());
         coding::write_raw(out, num_files);
-        for (uint64_t sst_id : level)
+        for (const auto& meta : level)
         {
-            coding::write_raw(out, sst_id);
+            coding::write_raw(out, meta->sst_id);
         }
     }
 
@@ -1095,15 +1210,15 @@ void mini_kv_store::load_manifest_and_rebuild_cache()
     uint32_t num_levels = 0;
     coding::read_raw(in, num_levels);
 
-    levels_.resize(num_levels);
+    std::vector<std::vector<uint64_t>> raw_levels(num_levels);
     for (uint32_t i{0}; i < num_levels; ++i)
     {
         uint32_t num_files = 0;
         coding::read_raw(in, num_files);
-        levels_[i].resize(num_files);
+        raw_levels[i].resize(num_files);
         for (uint32_t j{0}; j < num_files; ++j)
         {
-            coding::read_raw(in, levels_[i][j]);
+            coding::read_raw(in, raw_levels[i][j]);
         }
     }
 
@@ -1126,34 +1241,66 @@ void mini_kv_store::load_manifest_and_rebuild_cache()
     }
     in.close();
 
-    for (const auto& level : levels_)
+    auto loaded_ver = std::make_shared<Version>();
+    loaded_ver->levels.resize(std::max<size_t>(raw_levels.size(), options_.num_levels));
+
+    for (size_t lvl = 0; lvl < raw_levels.size(); ++lvl)
     {
-        for (uint64_t sst_id : level)
+        for (uint64_t sst_id : raw_levels[lvl])
         {
             std::string sst_path = generate_sst_filename(sst_id);
             std::ifstream sst_file(sst_path, std::ios::binary | std::ios::ate);
             if (!sst_file.is_open()) throw std::runtime_error("MANIFEST references missing SST");
 
-            uint64_t file_size = sst_file.tellg();
+            const uint64_t file_size = static_cast<uint64_t>(sst_file.tellg());
             if (file_size < 16) throw std::runtime_error("MANIFEST references truncated SST");
 
-            sst_file.seekg(-16, std::ios::end);
-            uint64_t index_offset = 0, bloom_offset = 0;
-            coding::read_raw(sst_file, index_offset);
-            coding::read_raw(sst_file, bloom_offset);
-            if (!sst_file || index_offset > bloom_offset || bloom_offset > file_size - 16)
-                throw std::runtime_error("Invalid SST footer");
+            bool is_v2_sst = false;
+            if (file_size >= 32)
+            {
+                sst_file.seekg(-8, std::ios::end);
+                uint64_t tail_magic = 0;
+                coding::read_raw(sst_file, tail_magic);
+                is_v2_sst = (tail_magic == kSstV2Magic);
+            }
 
-            uint64_t bloom_size = (file_size - 16) - bloom_offset;
+            uint64_t index_offset = 0;
+            uint64_t bloom_offset = 0;
+            uint64_t meta_offset = 0;
+            uint64_t bloom_end = 0;
+
+            if (is_v2_sst)
+            {
+                sst_file.seekg(-32, std::ios::end);
+                coding::read_raw(sst_file, index_offset);
+                coding::read_raw(sst_file, bloom_offset);
+                coding::read_raw(sst_file, meta_offset);
+                if (!sst_file || index_offset > bloom_offset || bloom_offset > meta_offset ||
+                    meta_offset > file_size - 32)
+                {
+                    throw std::runtime_error("Invalid SST v2 footer");
+                }
+                bloom_end = meta_offset;
+            }
+            else
+            {
+                sst_file.seekg(-16, std::ios::end);
+                coding::read_raw(sst_file, index_offset);
+                coding::read_raw(sst_file, bloom_offset);
+                if (!sst_file || index_offset > bloom_offset || bloom_offset > file_size - 16)
+                {
+                    throw std::runtime_error("Invalid SST footer");
+                }
+                bloom_end = file_size - 16;
+            }
+
+            const uint64_t bloom_size = bloom_end - bloom_offset;
             std::vector<uint8_t> bloom_data(bloom_size);
-
             sst_file.seekg(bloom_offset, std::ios::beg);
             coding::read_buffer(sst_file, std::span{bloom_data});
 
-            bloom_cache_[sst_id] = std::move(bloom_data);
-
             sst_file.seekg(index_offset, std::ios::beg);
-            std::vector<index_record> sparse_index;
+            std::vector<IndexRecord> sparse_index;
             while (true)
             {
                 const auto position = sst_file.tellg();
@@ -1169,20 +1316,71 @@ void mini_kv_store::load_manifest_and_rebuild_cache()
 
                 sparse_index.emplace_back(std::move(idx_key), block_offset);
             }
-            index_cache_[sst_id] = std::move(sparse_index);
 
-            if (!has_v2_meta)
+            auto meta = std::make_shared<TableMeta>();
+            meta->sst_id = sst_id;
+            meta->file_size = file_size;
+            meta->data_end = index_offset;
+            meta->file_path = sst_path;
+            meta->bloom_filter = std::move(bloom_data);
+            meta->sparse_index = std::move(sparse_index);
+
+            if (is_v2_sst)
             {
-                sst_scanner scanner(sst_path);
-                while (scanner.has_next())
+                sst_file.seekg(meta_offset, std::ios::beg);
+                uint32_t min_klen = 0, max_klen = 0;
+                if (!coding::read_raw(sst_file, min_klen)) throw std::runtime_error("Invalid SST meta");
+                meta->min_key = coding::read_slice(sst_file, min_klen);
+                if (!sst_file || !coding::read_raw(sst_file, max_klen)) throw std::runtime_error("Invalid SST meta");
+                meta->max_key = coding::read_slice(sst_file, max_klen);
+                if (!sst_file || !coding::read_raw(sst_file, meta->max_seq)) throw std::runtime_error("Invalid SST meta");
+                meta->may_have_cross_block_duplicates = false;
+
+                if (!has_v2_meta && meta->max_seq >= current_seq_.load(std::memory_order_relaxed))
                 {
-                    const auto record = scanner.next();
-                    if (record.seq >= current_seq_.load(std::memory_order_relaxed))
-                        current_seq_.store(record.seq + 1, std::memory_order_relaxed);
+                    current_seq_.store(meta->max_seq + 1, std::memory_order_relaxed);
                 }
             }
+            else
+            {
+                meta->may_have_cross_block_duplicates = true;
+                if (!meta->sparse_index.empty())
+                {
+                    meta->min_key = meta->sparse_index.front().key;
+                    // Scan only the last block to obtain max_key and max_seq
+                    sst_file.seekg(meta->sparse_index.back().offset, std::ios::beg);
+                    while (static_cast<uint64_t>(sst_file.tellg()) < index_offset)
+                    {
+                        uint32_t iks = 0;
+                        if (!coding::read_raw(sst_file, iks) || iks < sizeof(uint64_t)) break;
+                        const uint32_t rk = iks - sizeof(uint64_t);
+                        std::string k = coding::read_slice(sst_file, rk);
+                        uint64_t pack = 0;
+                        uint32_t vsz = 0;
+                        if (!coding::read_raw(sst_file, pack) || !coding::read_raw(sst_file, vsz)) break;
+                        sst_file.seekg(static_cast<std::streamoff>(vsz), std::ios::cur);
+                        meta->max_key = std::move(k);
+                        const uint64_t seq = pack >> 8;
+                        if (seq > meta->max_seq) meta->max_seq = seq;
+                    }
+                }
+                if (!has_v2_meta)
+                {
+                    sst_scanner scanner(sst_path);
+                    while (scanner.has_next())
+                    {
+                        const auto record = scanner.next();
+                        if (record.seq >= current_seq_.load(std::memory_order_relaxed))
+                            current_seq_.store(record.seq + 1, std::memory_order_relaxed);
+                    }
+                }
+            }
+
+            loaded_ver->levels[lvl].push_back(std::move(meta));
         }
     }
+
+    current_version_ = std::move(loaded_ver);
 }
 
 uint32_t mini_kv_store::bloom_hash(std::string_view key, uint32_t seed)
@@ -1213,30 +1411,24 @@ std::vector<uint8_t> mini_kv_store::generate_bloom_filter(const std::vector<std:
     return filter;
 }
 
-bool mini_kv_store::may_exist_in_sst(uint64_t sst_id, std::string_view key) const
+bool mini_kv_store::may_exist_in_meta(const TableMeta& meta, std::string_view key) const
 {
     stats_.bloom_checks.fetch_add(1, std::memory_order_relaxed);
-    std::shared_lock lock(cache_mutex_);
-    auto it = bloom_cache_.find(sst_id);
-    if (it == bloom_cache_.end() || it->second.empty())
-    {
-        return true;
-    }
+    const auto& filter = meta.bloom_filter;
+    if (filter.empty()) return true;
 
-    const auto& filter = it->second;
-    size_t num_bits = filter.size() * 8;
-
+    const size_t num_bits = filter.size() * 8;
     constexpr std::array<uint32_t, 3> seeds{0x12345678U, 0x87654321U, 0xABCDEF01U};
-    const bool may_exist = std::ranges::none_of(seeds, [&](const uint32_t seed)
+    for (const uint32_t seed : seeds)
     {
         const uint32_t h = bloom_hash(key, seed) % num_bits;
-        return (filter[h / 8] & (1 << (h % 8))) == 0;
-    });
-    if (!may_exist)
-    {
-        stats_.bloom_rejections.fetch_add(1, std::memory_order_relaxed);
+        if ((filter[h / 8] & (1 << (h % 8))) == 0)
+        {
+            stats_.bloom_rejections.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
     }
-    return may_exist;
+    return true;
 }
 
 std::shared_ptr<const std::vector<std::byte>> mini_kv_store::fetch_block(const uint64_t sst_id,
@@ -1294,38 +1486,55 @@ std::shared_ptr<const std::vector<std::byte>> mini_kv_store::fetch_block(const u
     return {new_elem, &(new_elem->data)};
 }
 
-SearchResult mini_kv_store::search_in_sstable(const std::string_view key, const uint64_t sst_id) const
+SearchResult mini_kv_store::search_in_sstable_meta(const std::string_view key, const TableMeta& meta) const
 {
-    const auto sst_path = generate_sst_filename(sst_id);
-    std::ifstream sst_file(sst_path, std::ios::binary);
-    if (!sst_file.is_open()) return {SearchStatus::FNotOpen, ""};
+    const auto& sparse_index = meta.sparse_index;
+    if (sparse_index.empty()) return {SearchStatus::kNotFound, ""};
+
+    auto first_ge = std::lower_bound(sparse_index.begin(), sparse_index.end(), key,
+        [](const IndexRecord& elem, const std::string_view k)
+        {
+            return elem.key < k;
+        });
+
+    if (first_ge == sparse_index.begin() && first_ge->key > key)
+    {
+        return {SearchStatus::kNotFound, ""};
+    }
 
     std::array<std::pair<uint64_t, uint64_t>, 2> candidate_blocks{};
     size_t candidate_count = 0;
+
+    auto add_block = [&](size_t index)
     {
-        std::shared_lock lock(cache_mutex_);
-        const auto& sparse_index = index_cache_.at(sst_id);
-        if (sparse_index.empty()) return {SearchStatus::kNotFound, ""};
-        auto first_ge = std::lower_bound(sparse_index.begin(), sparse_index.end(), key,
-            [](const index_record& elem, const std::string_view k)
-            {
-                return elem.key < k;
-            });
-        if (first_ge == sparse_index.begin() && first_ge->key > key)
-            return {SearchStatus::kNotFound, ""};
+        const uint64_t end = index + 1 < sparse_index.size() ? sparse_index[index + 1].offset : meta.data_end;
+        candidate_blocks[candidate_count++] = {sparse_index[index].offset, end};
+    };
+
+    if (!meta.may_have_cross_block_duplicates)
+    {
+        size_t target_idx = 0;
+        if (first_ge != sparse_index.end() && first_ge->key == key)
+        {
+            target_idx = static_cast<size_t>(first_ge - sparse_index.begin());
+        }
+        else if (first_ge == sparse_index.end())
+        {
+            target_idx = sparse_index.size() - 1;
+        }
+        else
+        {
+            target_idx = static_cast<size_t>(first_ge - sparse_index.begin() - 1);
+        }
+        add_block(target_idx);
+    }
+    else
+    {
         size_t first_index = first_ge == sparse_index.begin() ? 0 :
                              static_cast<size_t>(first_ge - sparse_index.begin() - 1);
         if (first_ge == sparse_index.end()) first_index = sparse_index.size() - 1;
         const bool check_equal_block = first_ge != sparse_index.end() &&
                                        first_ge != sparse_index.begin() && first_ge->key == key;
-        sst_file.seekg(-static_cast<std::streamoff>(sizeof(uint64_t) * 2), std::ios::end);
-        uint64_t data_end = 0;
-        if (!coding::read_raw(sst_file, data_end)) throw std::runtime_error("Invalid SST footer");
-        auto add_block = [&](size_t index)
-        {
-            const uint64_t end = index + 1 < sparse_index.size() ? sparse_index[index + 1].offset : data_end;
-            candidate_blocks[candidate_count++] = {sparse_index[index].offset, end};
-        };
         add_block(first_index);
         if (check_equal_block) add_block(first_index + 1);
     }
@@ -1333,7 +1542,7 @@ SearchResult mini_kv_store::search_in_sstable(const std::string_view key, const 
     for (size_t candidate = 0; candidate < candidate_count; ++candidate)
     {
         const auto [target_block_offset, next_block_offset] = candidate_blocks[candidate];
-        auto block_data_ptr = fetch_block(sst_id, target_block_offset, next_block_offset);
+        auto block_data_ptr = fetch_block(meta.sst_id, target_block_offset, next_block_offset);
         if (!block_data_ptr) return {SearchStatus::FNotOpen, ""};
 
         size_t offset = 0;
