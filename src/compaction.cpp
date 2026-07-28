@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <queue>
 #include <stdexcept>
 
@@ -79,19 +80,14 @@ std::vector<std::shared_ptr<const TableMeta>> CompactionStrategy::execute_compac
         }
     }
 
-    // Active output SST state
     uint64_t cur_sst_id = 0;
     std::string cur_sst_path;
     std::ofstream cur_file;
-    std::vector<IndexRecord> cur_index;
-    std::vector<std::string> cur_bloom_keys;
-    uint64_t cur_offset = 0;
-    uint64_t last_block_offset = 0;
-    uint64_t cur_max_seq = 0;
-    std::string cur_min_key;
-    std::string cur_max_key;
-    bool cur_open = false;
+    std::unique_ptr<SstBlockBuilder> builder;
     uint64_t total_bytes_written = 0;
+
+    const size_t block_size = std::max<size_t>(store->options_.block_size, 512);
+    const size_t restart_interval = std::max<size_t>(store->options_.block_restart_interval, 1);
 
     auto open_next_sst = [&]()
     {
@@ -99,23 +95,35 @@ std::vector<std::shared_ptr<const TableMeta>> CompactionStrategy::execute_compac
         cur_sst_path = store->generate_sst_filename(cur_sst_id);
         cur_file.open(cur_sst_path, std::ios::binary | std::ios::trunc);
         if (!cur_file.is_open()) throw std::runtime_error("Cannot open compaction SST");
-        cur_index.clear();
-        cur_bloom_keys.clear();
-        cur_offset = 0;
-        last_block_offset = 0;
-        cur_max_seq = 0;
-        cur_min_key.clear();
-        cur_max_key.clear();
-        cur_open = true;
+        builder = std::make_unique<SstBlockBuilder>(cur_file, block_size, restart_interval);
     };
 
     auto finalize_current_sst = [&]()
     {
-        if (!cur_open) return;
-        const uint64_t index_offset = cur_offset;
-        std::vector<uint8_t> bloom_data = store->generate_bloom_filter(cur_bloom_keys);
+        if (!builder) return;
+        builder->finish();
+        if (builder->empty())
+        {
+            cur_file.close();
+            std::error_code ec;
+            std::filesystem::remove(cur_sst_path, ec);
+            builder.reset();
+            return;
+        }
+
+        const uint64_t index_offset = builder->data_bytes_written();
+        auto sparse_index = builder->take_sparse_index();
+        auto bloom_keys = builder->take_bloom_keys();
+        std::vector<uint8_t> bloom_data = store->generate_bloom_filter(bloom_keys);
+
         mini_kv_store::write_sst_trailer(
-            cur_file, index_offset, cur_index, bloom_data, cur_min_key, cur_max_key, cur_max_seq);
+            cur_file,
+            index_offset,
+            sparse_index,
+            bloom_data,
+            builder->min_key(),
+            builder->max_key(),
+            builder->max_seq());
 
         cur_file.flush();
         if (!cur_file) throw std::runtime_error("Cannot write compaction SST");
@@ -128,22 +136,23 @@ std::vector<std::shared_ptr<const TableMeta>> CompactionStrategy::execute_compac
         meta->sst_id = cur_sst_id;
         meta->file_size = file_size;
         meta->data_end = index_offset;
-        meta->max_seq = cur_max_seq;
-        meta->min_key = std::move(cur_min_key);
-        meta->max_key = std::move(cur_max_key);
-        meta->sparse_index = std::move(cur_index);
+        meta->max_seq = builder->max_seq();
+        meta->min_key = builder->min_key();
+        meta->max_key = builder->max_key();
+        meta->sparse_index = std::move(sparse_index);
         meta->bloom_filter = std::move(bloom_data);
         meta->may_have_cross_block_duplicates = false;
+        meta->has_restarts = true;
+        meta->uses_double_hash_bloom = true;
         meta->file_path = cur_sst_path;
 
         outputs.push_back(std::move(meta));
         total_bytes_written += file_size;
-        cur_open = false;
+        builder.reset();
     };
 
     std::string last_key;
     bool have_last_key = false;
-    const uint64_t block_size = std::max<size_t>(store->options_.block_size, 512);
 
     while (!min_heap.empty())
     {
@@ -157,36 +166,16 @@ std::vector<std::shared_ptr<const TableMeta>> CompactionStrategy::execute_compac
 
             if (!drop_tombstones || top.record.type != OperationType::kDeletion)
             {
-                if (cur_open && cur_offset >= target_file_size)
+                if (builder && builder->approx_bytes() >= target_file_size)
                 {
                     finalize_current_sst();
                 }
-                if (!cur_open)
+                if (!builder)
                 {
                     open_next_sst();
-                    cur_min_key = top.record.key;
                 }
 
-                if (cur_offset - last_block_offset >= block_size || cur_offset == 0)
-                {
-                    cur_index.emplace_back(IndexRecord{top.record.key, cur_offset});
-                    last_block_offset = cur_offset;
-                }
-
-                cur_bloom_keys.push_back(top.record.key);
-                cur_max_key = top.record.key;
-                if (top.record.seq > cur_max_seq) cur_max_seq = top.record.seq;
-
-                const uint32_t internal_key_size = static_cast<uint32_t>(top.record.key.size() + sizeof(uint64_t));
-                coding::write_raw(cur_file, internal_key_size);
-                coding::write_slice(cur_file, top.record.key);
-                const uint64_t pack = (top.record.seq << 8) | static_cast<uint8_t>(top.record.type);
-                coding::write_raw(cur_file, pack);
-                const uint32_t value_size = static_cast<uint32_t>(top.record.value.size());
-                coding::write_raw(cur_file, value_size);
-                coding::write_slice(cur_file, top.record.value);
-
-                cur_offset = static_cast<uint64_t>(cur_file.tellp());
+                builder->add_parsed_record(top.record.key, top.record.seq, top.record.type, top.record.value);
             }
         }
 
@@ -214,7 +203,6 @@ void LeveledCompaction::compact(mini_kv_store* store)
     const size_t multiplier = std::max<size_t>(store->options_.level_size_multiplier, 2);
     const size_t target_sst_bytes = store->options_.effective_target_sst_bytes();
 
-    // Limit cascade steps per wake-up so background compaction makes bounded progress cleanly
     for (int round = 0; round < 32; ++round)
     {
         std::shared_ptr<const Version> ver = store->snapshot_version();
@@ -272,10 +260,11 @@ void LeveledCompaction::compact(mini_kv_store* store)
                 throw;
             }
             store->publish_version_locked(std::move(next_ver), input_tables);
+            store->flush_done_cv_.notify_all();
             continue;
         }
 
-        // Priority 2: Pick the level L_i (1 <= i <= num_levels - 2) with highest budget ratio > 1.0
+        // Priority 2: Pick level L_i (1 <= i <= num_levels - 2) with highest budget ratio > 1.0
         int pick_level = -1;
         double best_score = 1.0;
         uint64_t budget = l1_max_bytes;
@@ -296,7 +285,6 @@ void LeveledCompaction::compact(mini_kv_store* store)
         const auto& src_level = ver->levels[pick_level];
         const auto& dst_level = ver->levels[pick_level + 1];
 
-        // Choose SSTable from src_level minimizing overlap bytes in dst_level (tie-break round-robin)
         size_t start_idx = level_cursors_[pick_level] % src_level.size();
         size_t best_idx = start_idx;
         uint64_t min_overlap_bytes = std::numeric_limits<uint64_t>::max();
@@ -316,7 +304,7 @@ void LeveledCompaction::compact(mini_kv_store* store)
             {
                 min_overlap_bytes = overlap_bytes;
                 best_idx = idx;
-                if (overlap_bytes == 0) break; // Trivial zero-overlap move candidate!
+                if (overlap_bytes == 0) break;
             }
         }
         level_cursors_[pick_level] = (best_idx + 1) % src_level.size();
@@ -348,9 +336,8 @@ void LeveledCompaction::compact(mini_kv_store* store)
         std::vector<std::shared_ptr<const TableMeta>> new_dst_tables;
         if (input_tables.size() == 1 && !drop_tombstones)
         {
-            // Zero-overlap trivial move from L_i to L_{i+1}: zero disk I/O!
             new_dst_tables.push_back(victim);
-            input_tables.clear(); // Not retired/deleted; moved directly!
+            input_tables.clear();
         }
         else
         {
@@ -382,6 +369,7 @@ void LeveledCompaction::compact(mini_kv_store* store)
             throw;
         }
         store->publish_version_locked(std::move(next_ver), input_tables);
+        store->flush_done_cv_.notify_all();
     }
 }
 
@@ -410,7 +398,6 @@ void SizeTieredCompaction::compact(mini_kv_store* store)
         const size_t next_lvl = std::min(src_lvl + 1, num_levels - 1);
         const auto files_to_compact = ver->levels[src_lvl];
 
-        // Safe to drop tombstones only if no older runs exist at or below next_lvl
         bool drop_tombstones = true;
         if (src_lvl < next_lvl)
         {
@@ -423,8 +410,6 @@ void SizeTieredCompaction::compact(mini_kv_store* store)
                 }
             }
         }
-        // When src_lvl == next_lvl (bottom-most level in-place merge), all files at bottom level
-        // are included and no deeper levels exist, so drop_tombstones remains true.
 
         auto new_tables = execute_compaction_split(
             store, files_to_compact, drop_tombstones, std::numeric_limits<size_t>::max());
@@ -447,5 +432,6 @@ void SizeTieredCompaction::compact(mini_kv_store* store)
             throw;
         }
         store->publish_version_locked(std::move(next_ver), files_to_compact);
+        store->flush_done_cv_.notify_all();
     }
 }
