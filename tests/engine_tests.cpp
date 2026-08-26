@@ -675,6 +675,37 @@ static void obsolete_sst_reclaim()
     store.close();
 }
 
+static void options_and_stats()
+{
+    Options opts;
+    opts.compaction_type = CompactionType::kLeveled;
+    opts.memtable_size_threshold = 4096;
+    opts.l0_compaction_trigger = 4;
+    opts.l1_max_bytes = 16384;
+    opts.target_sst_file_size = 4096;
+    opts.wal_sync = SyncMode::kFlushOnly;
+
+    mini_kv_store store(opts);
+    for (int i = 0; i < 400; ++i)
+    {
+        store.put("os_" + std::to_string(i), std::string(128, static_cast<char>('a' + (i % 26))));
+    }
+    store.flush();
+    for (int i = 0; i < 400; ++i)
+    {
+        require(!store.get("os_" + std::to_string(i)).empty(), "hit read");
+        require(store.get("absent_os_" + std::to_string(i)).empty(), "miss read");
+    }
+    const auto stats = store.get_stats();
+    require(stats.puts == 400, "stats counts puts");
+    require(stats.gets == 800, "stats counts gets");
+    require(stats.logical_bytes_written > 0, "stats counts logical bytes");
+    require(stats.wal_bytes_written > stats.logical_bytes_written, "WAL includes framing+CRC");
+    require(stats.sst_write_amplification() >= 1.0, "SST write amplification >= 1.0");
+    require(stats.bloom_checks > 0 && stats.bloom_rejections > 0, "bloom filter rejects absent probes");
+    store.close();
+}
+
 int main(int argc, char** argv)
 {
     executable = fs::absolute(argv[0]);
@@ -689,7 +720,8 @@ int main(int argc, char** argv)
         {"concurrent_compaction", concurrent_compaction}, {"io_failure", io_failure},
         {"wal_crc_corruption", wal_crc_corruption}, {"wal_rotation", wal_rotation},
         {"db_dir_isolation", db_dir_isolation}, {"leveled_multilevel", leveled_multilevel},
-        {"size_tiered_compaction", size_tiered_compaction}, {"obsolete_sst_reclaim", obsolete_sst_reclaim}};
+        {"size_tiered_compaction", size_tiered_compaction}, {"obsolete_sst_reclaim", obsolete_sst_reclaim},
+        {"options_and_stats", options_and_stats}};
     try
     {
         if (argc != 2 || !cases.contains(argv[1])) throw std::runtime_error("provide a registered test case");

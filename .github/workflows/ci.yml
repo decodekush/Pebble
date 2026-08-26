@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-release
+            cc: gcc
+            cxx: g++
+            build_type: Release
+            cmake_flags: ""
+            env_vars: ""
+          - name: clang-asan-ubsan
+            cc: clang
+            cxx: clang++
+            build_type: Debug
+            cmake_flags: "-DMINI_LEVELDB_SANITIZERS=ON"
+            env_vars: "ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
+          - name: clang-tsan
+            cc: clang
+            cxx: clang++
+            build_type: Debug
+            cmake_flags: "-DMINI_LEVELDB_TSAN=ON"
+            env_vars: "TSAN_OPTIONS=halt_on_error=1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} ${{ matrix.cmake_flags }}
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Unit Tests
+        run: ${{ matrix.env_vars }} ctest --test-dir build -L unit --output-on-failure
+
+      - name: Integration Tests
+        run: ${{ matrix.env_vars }} ctest --test-dir build -L integration --output-on-failure
+
+      - name: Stress & 220x kill -9 Fault Injection Tests
+        run: ${{ matrix.env_vars }} ctest --test-dir build -L stress --output-on-failure
+
+      - name: Benchmark & Demo Smoke
+        run: |
+          ${{ matrix.env_vars }} ./build/mini_kv_bench --correctness
+          ${{ matrix.env_vars }} ./build/mini_leveldb_demo build/demo-smoke

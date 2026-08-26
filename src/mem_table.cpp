@@ -85,7 +85,7 @@ SearchResult mem_table::get(const std::string_view key) const
 {
     Node* current = head_;
     const int top_level = current_level_.load(std::memory_order_acquire);
-    for (int i = top_level; i >= 0; --i)
+    for (int i = top_level; i >= 1; --i)
     {
         while (true)
         {
@@ -102,17 +102,31 @@ SearchResult mem_table::get(const std::string_view key) const
         }
     }
 
-    Node* candidate = current->forward[0].load(std::memory_order_acquire);
-    if (candidate != nullptr)
+    // At level 0, inspect the exact loaded `next` directly instead of re-loading
+    // `current->forward[0]`, preventing a concurrent insertion between `current`
+    // and `next` from masquerading as a missing key.
+    while (true)
     {
-        const auto view = candidate->decode();
-        if (view.key == key)
+        Node* next = current->forward[0].load(std::memory_order_acquire);
+        if (next == nullptr) break;
+        const std::string_view next_key = next->decode_key();
+        const int cmp = next_key.compare(key);
+        if (cmp < 0)
         {
+            current = next;
+        }
+        else if (cmp == 0)
+        {
+            const auto view = next->decode();
             if (view.type == OperationType::kDeletion)
             {
                 return {SearchStatus::kFoundDeletion, ""};
             }
             return {SearchStatus::kFoundValue, std::string(view.value)};
+        }
+        else
+        {
+            break;
         }
     }
 
