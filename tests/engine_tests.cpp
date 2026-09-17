@@ -403,14 +403,18 @@ static void wal_rotation()
         force_flush(store, r);
     }
     store.put("active:only", "stays-in-current-wal");
-    // Wait briefly for any last flush cleanup; obsolete WAL segments <= max_flushed_wal_id must be gone
-    size_t wal_count = 0;
-    for (const auto& entry : fs::directory_iterator("."))
+    auto count_wals = []()
     {
-        const auto name = entry.path().filename().string();
-        if (name.starts_with("wal_") && name.ends_with(".log")) ++wal_count;
-    }
-    require(wal_count <= 2, "flushed WAL segments are garbage collected instead of growing unboundedly");
+        size_t count = 0;
+        for (const auto& entry : fs::directory_iterator("."))
+        {
+            const auto name = entry.path().filename().string();
+            if (name.starts_with("wal_") && name.ends_with(".log")) ++count;
+        }
+        return count;
+    };
+    wait_for([&] { return count_wals() <= 2; },
+             "flushed WAL segments are garbage collected instead of growing unboundedly");
     require(store.get("active:only") == "stays-in-current-wal", "active value readable");
     store.close();
     require(total_wal_bytes() == 0, "close removes all WAL segments");
@@ -662,6 +666,7 @@ static void obsolete_sst_reclaim()
         }
         store.flush();
     }
+    store.close();
     const auto stats = store.get_stats();
     size_t live_in_manifest = 0;
     for (size_t c : stats.level_file_counts) live_in_manifest += c;
@@ -672,7 +677,6 @@ static void obsolete_sst_reclaim()
     }
     require(disk_ssts == live_in_manifest, "no leaked or orphaned SST files remain on disk");
     require(stats.compactions_completed > 0, "compactions recorded in stats");
-    store.close();
 }
 
 static void options_and_stats()

@@ -380,7 +380,7 @@ mini_kv_store::mini_kv_store(Options options)
     load_manifest_and_rebuild_cache();
     replay_wal_files();
 
-    active_wal_id_ = next_wal_id_++;
+    active_wal_id_ = next_wal_id_.fetch_add(1, std::memory_order_relaxed);
     data_->set_wal_id(active_wal_id_);
     open_wal_segment(active_wal_id_);
     publish_super_version();
@@ -403,7 +403,7 @@ mini_kv_store::~mini_kv_store()
 void mini_kv_store::close()
 {
     std::unique_lock lifecycle_lock(lifecycle_mutex_);
-    if (closed_) return;
+    if (closed_.load(std::memory_order_acquire)) return;
 
     uint64_t empty_trailing_wal_id = 0;
     {
@@ -429,7 +429,7 @@ void mini_kv_store::close()
         }
     }
 
-    closed_ = true;
+    closed_.store(true, std::memory_order_release);
     publish_super_version();
     {
         std::lock_guard lock(bg_mutex_);
@@ -462,7 +462,7 @@ void mini_kv_store::close()
 void mini_kv_store::flush()
 {
     std::shared_lock lifecycle_lock(lifecycle_mutex_);
-    if (closed_) throw std::runtime_error("Store is closed");
+    if (closed_.load(std::memory_order_acquire)) throw std::runtime_error("Store is closed");
 
     uint64_t target_seq = 0;
     {
@@ -500,28 +500,28 @@ std::shared_ptr<const Version> mini_kv_store::snapshot_version() const
 
 void mini_kv_store::publish_super_version()
 {
-    std::shared_ptr<SuperVersion> next_sv = std::make_shared<SuperVersion>();
-    {
-        std::lock_guard lock(active_mtx_);
-        next_sv->active = data_;
-    }
-    {
-        std::shared_lock lock(bg_mutex_);
-        next_sv->immutables.reserve(bg_queue_.size());
-        for (const auto& m : std::ranges::reverse_view(bg_queue_))
-        {
-            next_sv->immutables.push_back(m);
-        }
-    }
-    {
-        std::shared_lock lock(version_mutex_);
-        next_sv->version = current_version_;
-    }
-    next_sv->closed = closed_;
-
     std::array<std::shared_ptr<const SuperVersion>, kReaderStripes> retired_svs;
     {
         std::lock_guard pub_lock(sv_publish_mtx_);
+        std::shared_ptr<SuperVersion> next_sv = std::make_shared<SuperVersion>();
+        {
+            std::lock_guard lock(active_mtx_);
+            next_sv->active = data_;
+        }
+        {
+            std::lock_guard lock(bg_mutex_);
+            next_sv->immutables.reserve(bg_queue_.size());
+            for (const auto& m : std::ranges::reverse_view(bg_queue_))
+            {
+                next_sv->immutables.push_back(m);
+            }
+        }
+        {
+            std::shared_lock lock(version_mutex_);
+            next_sv->version = current_version_;
+        }
+        next_sv->closed = closed_.load(std::memory_order_acquire);
+
         for (size_t i = 0; i < kReaderStripes; ++i)
         {
             std::unique_lock stripe_lock(reader_stripes_[i].mtx);
@@ -656,7 +656,7 @@ std::string mini_kv_store::get(const std::string_view key) const
 void mini_kv_store::rotate_memtable_locked()
 {
     auto replacement = std::make_shared<mem_table>(compute_arena_hint(memtable_size_threshold_));
-    const uint64_t new_wal_id = next_wal_id_++;
+    const uint64_t new_wal_id = next_wal_id_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard wal_lock(wal_mutex_);
         close_wal_segment();
@@ -713,11 +713,11 @@ void mini_kv_store::maybe_wait_for_backpressure_locked()
 void mini_kv_store::apply_mutation(OperationType type, std::string_view key, std::string_view value)
 {
     std::shared_lock lifecycle_lock(lifecycle_mutex_);
-    if (closed_) throw std::runtime_error("Store is closed");
+    if (closed_.load(std::memory_order_acquire)) throw std::runtime_error("Store is closed");
 
     std::lock_guard write_lock(write_mutex_);
     {
-        std::shared_lock bg_lock(bg_mutex_);
+        std::lock_guard bg_lock(bg_mutex_);
         if (bg_error_) std::rethrow_exception(bg_error_);
     }
 
@@ -731,7 +731,7 @@ void mini_kv_store::apply_mutation(OperationType type, std::string_view key, std
     {
         maybe_wait_for_backpressure_locked();
         {
-            std::shared_lock bg_lock(bg_mutex_);
+            std::lock_guard bg_lock(bg_mutex_);
             if (bg_error_) std::rethrow_exception(bg_error_);
         }
         rotate_memtable_locked();
@@ -970,7 +970,10 @@ void mini_kv_store::replay_wal_files()
 
     for (const auto& [wal_id, path] : segments)
     {
-        if (wal_id >= next_wal_id_) next_wal_id_ = wal_id + 1;
+        if (wal_id >= next_wal_id_.load(std::memory_order_relaxed))
+        {
+            next_wal_id_.store(wal_id + 1, std::memory_order_relaxed);
+        }
         if (wal_id <= max_flushed_wal_id_)
         {
             std::filesystem::remove(path, ec);
@@ -981,7 +984,7 @@ void mini_kv_store::replay_wal_files()
 
     if (std::filesystem::exists(legacy_wal) && std::filesystem::file_size(legacy_wal, ec) > 0)
     {
-        pending_legacy_wal_cleanup_id_ = next_wal_id_;
+        pending_legacy_wal_cleanup_id_ = next_wal_id_.load(std::memory_order_relaxed);
     }
     else if (std::filesystem::exists(legacy_wal))
     {
@@ -1580,7 +1583,8 @@ void mini_kv_store::save_manifest_for_version(const Version& ver) const
     const uint64_t seq = current_seq_.load(std::memory_order_relaxed);
     coding::write_raw(out, seq);
     coding::write_raw(out, max_flushed_wal_id_);
-    coding::write_raw(out, next_wal_id_);
+    const uint64_t next_wal = next_wal_id_.load(std::memory_order_acquire);
+    coding::write_raw(out, next_wal);
 
     out.flush();
     if (!out) throw std::runtime_error("Cannot write MANIFEST");
@@ -1646,7 +1650,8 @@ void mini_kv_store::load_manifest_and_rebuild_cache()
         {
             current_seq_.store(saved_seq, std::memory_order_relaxed);
             max_flushed_wal_id_ = saved_flushed_wal;
-            next_wal_id_ = std::max(next_wal_id_, saved_next_wal);
+            const uint64_t cur_next_wal = next_wal_id_.load(std::memory_order_relaxed);
+            next_wal_id_.store(std::max(cur_next_wal, saved_next_wal), std::memory_order_relaxed);
             has_v2_meta = true;
         }
     }

@@ -149,7 +149,7 @@ private:
     std::filesystem::path db_dir_;
 
     mutable std::shared_mutex lifecycle_mutex_;
-    bool closed_ = false;
+    std::atomic<bool> closed_{false};
 
     // --- Active In-Memory Skip List (lock-free reads, serialized writers) ---
     mutable std::mutex write_mutex_;
@@ -182,7 +182,7 @@ private:
     mutable std::mutex wal_mutex_;
     uint64_t active_wal_id_ = 1;
     uint64_t max_flushed_wal_id_ = 0;
-    uint64_t next_wal_id_ = 1;
+    std::atomic<uint64_t> next_wal_id_{1};
     uint64_t pending_legacy_wal_cleanup_id_ = 0;
     std::vector<std::byte> wal_scratch_buf_;
 
@@ -270,10 +270,10 @@ private:
     SearchResult search_in_sstable_meta(std::string_view key, const TableMeta& meta, size_t stripe_idx) const;
 
     // --- Background Flush & Compaction Thread ---
-    mutable std::shared_mutex bg_mutex_;
+    mutable std::mutex bg_mutex_;
     std::deque<std::shared_ptr<mem_table>> bg_queue_;
-    std::condition_variable_any bg_cv_;
-    std::condition_variable_any flush_done_cv_;
+    std::condition_variable bg_cv_;
+    std::condition_variable flush_done_cv_;
     uint64_t completed_flush_seq_ = 0;
     uint64_t submitted_flush_seq_ = 0;
     std::atomic<bool> compaction_requested_{false};
